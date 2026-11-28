@@ -50,6 +50,8 @@ def _subscription_keyboard() -> InlineKeyboardMarkup:
 
 async def is_subscribed(bot: Bot, user_id: int) -> bool:
     """Return True only for users who are active members of the private channel."""
+    if user_id in settings.admin_user_ids:
+        return True
     try:
         chat_member = await bot.get_chat_member(
             chat_id=_normalize_channel_id(CHANNEL_ID),
@@ -128,7 +130,7 @@ class SubscriptionRequiredMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         user = getattr(event, "from_user", None)
-        if user is None:
+        if user is None or getattr(user, "is_bot", False):
             return await handler(event, data)
 
         chat = getattr(event, "chat", None)

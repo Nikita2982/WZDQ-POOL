@@ -34,6 +34,7 @@ const state={page:'home',genre:'electronic',duration:30,bpm:'low_double',sets:[]
 const telegram=window.Telegram?.WebApp;
 const initData=telegram?.initData || '';
 const $=selector=>document.querySelector(selector);
+function applyTelegramAvatar(element){if(!element||!state.user.photo_url||!/^https:\/\//i.test(state.user.photo_url))return;element.querySelector('img.telegram-avatar-photo')?.remove();element.classList.remove('has-photo');const image=document.createElement('img');image.className='telegram-avatar-photo';image.src=state.user.photo_url;image.alt='';image.referrerPolicy='no-referrer';image.addEventListener('load',()=>{element.classList.add('has-photo');},{once:true});image.addEventListener('error',()=>{image.remove();element.classList.remove('has-photo');},{once:true});element.prepend(image);}
 function haptic(){try{telegram?.HapticFeedback?.selectionChanged();}catch{}}
 function toast(message){clearTimeout(state.toastTimer);const el=$('#toast');el.textContent=message;el.hidden=false;state.toastTimer=setTimeout(()=>{el.hidden=true;},5000);}
 async function api(path,options={}){
@@ -60,7 +61,7 @@ function showGate(error){$('#access-gate').hidden=false;$('#gate-title').textCon
 async function bootstrap(){
   $('#access-gate').hidden=true;$('#generate-button').disabled=true;
   try{
-    const data=await api('/bootstrap');state.user=data.user;state.local=!!data.local;state.deliveryEnabled=!!data.delivery_enabled;state.demo=false;state.authenticated=true;
+    const data=await api('/bootstrap');state.user={...data.user,username:telegram?.initDataUnsafe?.user?.username||'',photo_url:telegram?.initDataUnsafe?.user?.photo_url||''};state.local=!!data.local;state.deliveryEnabled=!!data.delivery_enabled;state.demo=false;state.authenticated=true;
     data.genres.forEach(item=>{state.counts[item.id]=item.count;});
     state.sets=await api('/sets');
   }catch(error){
@@ -72,8 +73,8 @@ async function bootstrap(){
   $('#preview-note').hidden=!(state.local||state.demo);
   if(state.local)$('#preview-note p').textContent='Локальная версия · Реальный каталог из отдельной копии базы. Собирай и сохраняй сеты здесь. Отправка в Telegram отключена.';
   const firstName=state.user.first_name||'DJ';
-  document.querySelectorAll('.profile-name').forEach(el=>{el.replaceChildren(document.createTextNode(firstName));const small=document.createElement('small');small.textContent=state.local?'ЛОКАЛЬНАЯ ВЕРСИЯ':'СООБЩЕСТВО WZDQ';el.append(small);});
-  document.querySelectorAll('.avatar').forEach(el=>{el.textContent=firstName.slice(0,2).toUpperCase();});
+  document.querySelectorAll('.profile-name').forEach(el=>{el.replaceChildren(document.createTextNode(firstName));const small=document.createElement('small');small.textContent=state.user.username?'@'+state.user.username:(state.local?'ЛОКАЛЬНАЯ ВЕРСИЯ':'СООБЩЕСТВО WZDQ');el.append(small);});
+  document.querySelectorAll('.avatar').forEach(el=>{el.textContent=firstName.slice(0,2).toUpperCase();applyTelegramAvatar(el);});
   $('#generate-button').disabled=false;restoreBuilder();updateCounts();navigate(location.hash.slice(1)||'home',false);
 }
 function updateCounts(){
@@ -122,7 +123,36 @@ function audioButton(track){
   const title=escapeHtml(track.title||'Без названия'),artist=escapeHtml(track.artist||'Исполнитель не указан');
   return `<button class="track-play" type="button" data-audio-track="${Number(track.id)}" data-track-title="${title}" data-track-artist="${artist}" aria-label="Прослушать ${title} — ${artist}">${icon('play')}</button>`;
 }
-const audioPlayer={element:$('#mini-audio'),activeId:null,loading:false};
+const audioPlayer={element:$('#mini-audio'),activeId:null,loading:false,queue:[],volume:Number(localStorage.getItem('wzdq-player-volume')||0.8)};
+audioPlayer.element.volume=Math.max(0,Math.min(1,audioPlayer.volume));$('#mini-audio-volume').value=String(audioPlayer.element.volume);
+const audioWaveform={trackId:null,data:null,cache:new Map(),pending:new Map()};
+function drawAudioWaveform(){
+  const canvas=$('#mini-audio-waveform-canvas'),context=canvas?.getContext('2d');if(!canvas||!context)return;
+  const box=canvas.getBoundingClientRect(),ratio=Math.min(window.devicePixelRatio||1,2),width=Math.max(1,Math.round(box.width*ratio)),height=Math.max(1,Math.round(box.height*ratio));
+  if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;}
+  context.clearRect(0,0,width,height);
+  const peaks=audioWaveform.data?.peaks||[],count=peaks.length||100,gap=Math.max(1,ratio),barWidth=Math.max(1,(width-gap*(count-1))/count),mid=height/2;
+  const audio=audioPlayer.element,progress=Number.isFinite(audio.duration)&&audio.duration?audio.currentTime/audio.duration:0;
+  if(!peaks.length){context.fillStyle='#89529d';context.globalAlpha=.28;context.fillRect(0,mid,width,Math.max(1,ratio));}
+  for(let i=0;i<peaks.length;i++){
+    const value=peaks[i],barHeight=Math.max(1.5*ratio,value*(height*.84));
+    const x=i*(barWidth+gap);context.fillStyle=(i+.5)/count<=progress?'#e45bea':'#89529d';
+    context.globalAlpha=peaks.length?0.95:.24;context.fillRect(x,mid-barHeight/2,barWidth,barHeight);
+  }
+  context.globalAlpha=1;
+  const duration=Number.isFinite(audio.duration)&&audio.duration?audio.duration:audioWaveform.data?.duration_sec||0;
+  for(const second of audioWaveform.data?.drop_candidates||[]){
+    if(!duration)continue;const x=Math.round((second/duration)*width);
+    context.fillStyle='#ff69d4';context.fillRect(x,1*ratio,Math.max(1,ratio),height-2*ratio);
+    context.beginPath();context.arc(x,2*ratio,2*ratio,0,Math.PI*2);context.fill();
+  }
+}
+function selectAudioWaveform(trackId){
+  const id=String(trackId);audioWaveform.trackId=id;audioWaveform.data=audioWaveform.cache.get(id)||null;$('#mini-audio-waveform-legend').textContent=audioWaveform.data?'Розовые метки — вероятные дропы':'Загружаем форму волны…';drawAudioWaveform();
+  if(audioWaveform.data||audioWaveform.pending.has(id))return audioWaveform.pending.get(id);
+  const request=api(`/tracks/${encodeURIComponent(id)}/waveform`,{timeoutMs:120000}).then(data=>{audioWaveform.cache.set(id,data);if(audioWaveform.trackId===id){audioWaveform.data=data;$('#mini-audio-waveform-legend').textContent='Розовые метки — вероятные дропы';drawAudioWaveform();}}).catch(()=>{if(audioWaveform.trackId===id)$('#mini-audio-waveform-legend').textContent='Форма волны недоступна';}).finally(()=>audioWaveform.pending.delete(id));
+  audioWaveform.pending.set(id,request);return request;
+}
 function updateAudioUi(){
   const audio=audioPlayer.element;if(!audio)return;
   const playing=!audio.paused&&!audio.ended;
@@ -131,6 +161,9 @@ function updateAudioUi(){
   const seek=$('#mini-audio-seek'),duration=Number.isFinite(audio.duration)?audio.duration:0;
   $('#mini-audio-current').textContent=formatTime(Math.floor(audio.currentTime||0));$('#mini-audio-duration').textContent=formatTime(Math.floor(duration));
   seek.value=duration?String(Math.round(audio.currentTime/duration*1000)):'0';
+  drawAudioWaveform();
+  const index=audioPlayer.queue.findIndex(track=>track.id===String(audioPlayer.activeId));
+  $('#mini-audio-prev').disabled=index<=0;$('#mini-audio-next').disabled=index<0||index>=audioPlayer.queue.length-1;
 }
 async function playTrack(button){
   const id=String(button.dataset.audioTrack),audio=audioPlayer.element;
@@ -139,15 +172,22 @@ async function playTrack(button){
   audioPlayer.loading=true;button.disabled=true;
   try{
     const data=await api(`/tracks/${encodeURIComponent(id)}/audio-url`);
-    audioPlayer.activeId=id;$('#mini-audio-title').textContent=button.dataset.trackTitle||'Трек';$('#mini-audio-artist').textContent=button.dataset.trackArtist||'';$('#mini-audio-player').hidden=false;
+    const visible=[...document.querySelectorAll('[data-audio-track]')].filter(item=>item.getClientRects().length);
+    audioPlayer.queue=visible.map(item=>({id:String(item.dataset.audioTrack),title:item.dataset.trackTitle||'Трек',artist:item.dataset.trackArtist||''}));
+    if(!audioPlayer.queue.some(track=>track.id===id))audioPlayer.queue.push({id,title:button.dataset.trackTitle||'Трек',artist:button.dataset.trackArtist||''});
+    audioPlayer.activeId=id;$('#mini-audio-title').textContent=button.dataset.trackTitle||'Трек';$('#mini-audio-artist').textContent=button.dataset.trackArtist||'';$('#mini-audio-player').hidden=false;selectAudioWaveform(id);
     audio.src=new URL(data.url,location.origin).href;audio.load();await audio.play();updateAudioUi();
   }catch(error){toast(error.message||'Не удалось открыть аудиофайл.');}
   finally{audioPlayer.loading=false;button.disabled=false;}
 }
-audioPlayer.element.addEventListener('timeupdate',updateAudioUi);audioPlayer.element.addEventListener('loadedmetadata',updateAudioUi);audioPlayer.element.addEventListener('play',updateAudioUi);audioPlayer.element.addEventListener('pause',updateAudioUi);audioPlayer.element.addEventListener('ended',updateAudioUi);audioPlayer.element.addEventListener('error',()=>{audioPlayer.activeId=null;updateAudioUi();if(!$('#mini-audio-player').hidden)toast('Не удалось загрузить аудио. Нажми «Воспроизвести», чтобы попробовать снова.');});
+async function playQueueOffset(offset){const index=audioPlayer.queue.findIndex(track=>track.id===String(audioPlayer.activeId)),next=audioPlayer.queue[index+offset];if(!next||audioPlayer.loading)return;try{audioPlayer.loading=true;const data=await api(`/tracks/${encodeURIComponent(next.id)}/audio-url`);audioPlayer.activeId=next.id;$('#mini-audio-title').textContent=next.title;$('#mini-audio-artist').textContent=next.artist;selectAudioWaveform(next.id);audioPlayer.element.src=new URL(data.url,location.origin).href;audioPlayer.element.load();$('#mini-audio-player').hidden=false;await audioPlayer.element.play();updateAudioUi();}catch(error){toast(error.message||'Не удалось открыть аудиофайл.');}finally{audioPlayer.loading=false;}}
+audioPlayer.element.addEventListener('timeupdate',updateAudioUi);audioPlayer.element.addEventListener('loadedmetadata',updateAudioUi);audioPlayer.element.addEventListener('play',updateAudioUi);audioPlayer.element.addEventListener('pause',updateAudioUi);audioPlayer.element.addEventListener('ended',()=>{const index=audioPlayer.queue.findIndex(track=>track.id===String(audioPlayer.activeId));if(index>=0&&index<audioPlayer.queue.length-1)playQueueOffset(1);else updateAudioUi();});audioPlayer.element.addEventListener('error',()=>{audioPlayer.activeId=null;updateAudioUi();if(!$('#mini-audio-player').hidden)toast('Не удалось загрузить аудио. Нажми «Воспроизвести», чтобы попробовать снова.');});
 $('#mini-audio-toggle').addEventListener('click',async()=>{const audio=audioPlayer.element;if(!audio.src)return;if(audio.paused){try{await audio.play();}catch{toast('Не удалось воспроизвести трек.');}}else audio.pause();updateAudioUi();});
-$('#mini-audio-seek').addEventListener('input',event=>{const audio=audioPlayer.element;if(Number.isFinite(audio.duration)&&audio.duration)audio.currentTime=Number(event.target.value)/1000*audio.duration;});
-$('#mini-audio-close').addEventListener('click',()=>{const audio=audioPlayer.element;audio.pause();audio.removeAttribute('src');audio.load();audioPlayer.activeId=null;$('#mini-audio-player').hidden=true;updateAudioUi();});
+$('#mini-audio-prev').addEventListener('click',()=>playQueueOffset(-1));$('#mini-audio-next').addEventListener('click',()=>playQueueOffset(1));
+$('#mini-audio-seek').addEventListener('input',event=>{const audio=audioPlayer.element;if(Number.isFinite(audio.duration)&&audio.duration)audio.currentTime=Number(event.target.value)/1000*audio.duration;drawAudioWaveform();});
+$('#mini-audio-volume').addEventListener('input',event=>{const volume=Number(event.target.value);audioPlayer.element.volume=volume;audioPlayer.volume=volume;localStorage.setItem('wzdq-player-volume',String(volume));});
+$('#mini-audio-close').addEventListener('click',()=>{const audio=audioPlayer.element;audio.pause();audio.removeAttribute('src');audio.load();audioPlayer.activeId=null;audioWaveform.trackId=null;audioWaveform.data=null;$('#mini-audio-player').hidden=true;updateAudioUi();});
+window.addEventListener('resize',drawAudioWaveform);
 function formatDate(value){return value?new Date(value.endsWith('Z')||/[+-]\d\d:\d\d$/.test(value)?value:value+'Z').toLocaleDateString('ru-RU',{day:'numeric',month:'short'}):'Сегодня';}
 function saveCurrent(row){state.current=row;const at=state.sets.findIndex(item=>item.id===row.id);if(at<0)state.sets.unshift(row);else state.sets[at]=row;updateCounts();}
 function demoSet(){

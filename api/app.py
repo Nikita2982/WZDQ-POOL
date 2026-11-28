@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException
+import hmac
 
+from fastapi import FastAPI, Header, HTTPException, Query
+
+from config.settings import get_settings
 from database.crud import list_tracks
 from database.db import SessionLocal
 from scanner.scan_tracks import ChannelScanner
@@ -15,7 +18,7 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/tracks")
-    async def tracks(limit: int = 100) -> list[dict]:
+    async def tracks(limit: int = Query(default=100, ge=1, le=500)) -> list[dict]:
         async with SessionLocal() as session:
             rows = await list_tracks(session, limit=limit)
         return [
@@ -33,7 +36,15 @@ def create_app() -> FastAPI:
         ]
 
     @app.post("/admin/scan")
-    async def scan(limit: int | None = None) -> dict:
+    async def scan(
+        limit: int | None = Query(default=None, ge=1, le=10000),
+        token: str = Header(default="", alias="X-Admin-Token"),
+    ) -> dict:
+        expected = get_settings().admin_api_token
+        if not expected:
+            raise HTTPException(404, "Not found")
+        if not hmac.compare_digest(token, expected):
+            raise HTTPException(401, "Unauthorized")
         try:
             summary = await ChannelScanner().scan(limit=limit)
         except Exception as exc:

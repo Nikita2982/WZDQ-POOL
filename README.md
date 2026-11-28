@@ -443,6 +443,8 @@ venv/bin/python scripts/backfill_storage.py 20
 - `/fix_track <track_id> <bpm> <camelot_key>`
 - API: `/health`, `/tracks`, `/admin/scan`
 
+HTTP-маршрут `/admin/scan` принимает `X-Admin-Token` и доступен только при настроенном `ADMIN_API_TOKEN`; без токена маршрут отключён. Публичный `/tracks` ограничен 500 записями за запрос.
+
 ## Следующие улучшения
 
 - вынести сканирование и анализ в отдельный worker на `arq` или `celery`;

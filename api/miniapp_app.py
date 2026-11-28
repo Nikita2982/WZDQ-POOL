@@ -9,18 +9,23 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from api.miniapp import router as miniapp_router
 from api.miniapp_youtube import router as youtube_router, cleanup_audio
 from api.miniapp_profile import router as profile_router
 from api.miniapp_knowledge import router as knowledge_router
 from api.miniapp_audio import router as audio_router
-from api.miniapp_spotify import router as spotify_router
+from api.miniapp_spotify import (
+    _restore_spotify_delivery_job,
+    _save_spotify_delivery_job,
+    _spotify_delivery_worker,
+    router as spotify_router,
+)
 from config.settings import get_settings
 
 from database.db import SessionLocal, close_db, init_db
-from api.miniapp_models import MiniAppSet, MiniAppYouTubeJob
+from api.miniapp_models import MiniAppSet, MiniAppSpotifyDeliveryJob, MiniAppYouTubeJob
 
 
 @asynccontextmanager
@@ -45,7 +50,25 @@ async def lifespan(app: FastAPI):
         await session.execute(update(MiniAppSet).where(MiniAppSet.status == "sending").values(status="interrupted"))
         await session.execute(update(MiniAppYouTubeJob).where(MiniAppYouTubeJob.status == "running").values(
             status="interrupted", progress="Разбор прерван при перезапуске. Запусти его снова."))
+        pending_deliveries = (await session.scalars(select(MiniAppSpotifyDeliveryJob).where(
+            MiniAppSpotifyDeliveryJob.status.in_(["queued", "sending"])
+        ).order_by(MiniAppSpotifyDeliveryJob.created_at.asc()))).all()
         await session.commit()
+    for row in pending_deliveries:
+        job = _restore_spotify_delivery_job(row)
+        if row.user_id in app.state.spotify_delivery_active:
+            job["status"] = "interrupted"
+            job["message"] = "Не удалось автоматически возобновить: у пользователя уже есть активная отправка."
+            await _save_spotify_delivery_job(job)
+            continue
+        job["status"] = "queued"
+        job["message"] = "Возобновляю отправку с последнего сохранённого трека…"
+        app.state.spotify_delivery_jobs[job["id"]] = job
+        app.state.spotify_delivery_active[job["user_id"]] = job["id"]
+        await _save_spotify_delivery_job(job)
+        task = asyncio.create_task(_spotify_delivery_worker(app, job["id"]))
+        app.state.spotify_delivery_tasks.add(task)
+        task.add_done_callback(app.state.spotify_delivery_tasks.discard)
     try:
         yield
     finally:

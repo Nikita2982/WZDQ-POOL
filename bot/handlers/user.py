@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import uuid
 
@@ -30,6 +31,7 @@ from database.db import SessionLocal
 from subscription import CHECK_SUBSCRIPTION_CALLBACK, require_subscription
 
 router = Router()
+logger = logging.getLogger(__name__)
 settings = get_settings()
 audio_delivery = AudioDeliveryService()
 WELCOME_IMAGE_PATH = Path(__file__).resolve().parents[2] / "assets" / "welcome.png"
@@ -56,6 +58,42 @@ class PlaylistStates(StatesGroup):
     genre = State()
     bpm_bucket = State()
     duration = State()
+
+
+@router.message(F.audio)
+async def spotify_partner_audio_handler(message: Message) -> None:
+    """Forward partner-delivered Spotify audio using this bot's Telegram file_id."""
+    sender = message.from_user
+    partner_bot_id = settings.spotify_partner_bot_id
+    audio = message.audio
+    if (
+        not sender
+        or not sender.is_bot
+        or not partner_bot_id
+        or sender.id != partner_bot_id
+        or not audio
+    ):
+        return
+
+    caption = (message.caption or "").strip()
+    if not caption.isdecimal():
+        logger.warning("Ignoring partner Spotify audio with invalid recipient caption")
+        return
+    recipient_id = int(caption)
+    if recipient_id <= 0 or recipient_id == message.bot.id:
+        logger.warning("Ignoring partner Spotify audio with invalid recipient id")
+        return
+
+    try:
+        await message.bot.send_audio(
+            chat_id=recipient_id,
+            audio=audio.file_id,
+            title=audio.title,
+            performer=audio.performer,
+            duration=audio.duration,
+        )
+    except Exception:
+        logger.exception("Could not forward partner Spotify audio to recipient_id=%s", recipient_id)
 
 
 @router.message(CommandStart())

@@ -34,31 +34,37 @@ class AudioAnalysisResult:
 
 
 class AudioAnalyzer:
-    def analyze_file(self, file_path: str | Path) -> AudioAnalysisResult:
+    def analyze_file(
+        self,
+        file_path: str | Path,
+        *,
+        duration: int = 75,
+        sample_rate: int = 11_025,
+    ) -> AudioAnalysisResult:
         path = Path(file_path)
         metadata = self._read_tags(path)
-        duration = metadata["duration_sec"]
+        track_duration = metadata["duration_sec"]
         title = metadata["title"] or path.stem
 
-        y, sr = librosa.load(path.as_posix(), mono=True, duration=180)
+        y, sr = librosa.load(path.as_posix(), mono=True, duration=duration, sr=sample_rate)
         tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
         bpm = self._normalize_tempo(tempo)
 
-        musical_key = self._estimate_key(y=y, sr=sr)
+        musical_key = self._estimate_key(y=y, sr=sr, fast=True)
         camelot_key = musical_key_to_camelot(musical_key)
         energy_level = self._estimate_energy(y, sr)
 
         return AudioAnalysisResult(
             artist=metadata["artist"],
             title=title,
-            duration_sec=duration,
+            duration_sec=track_duration,
             bpm=round(bpm, 2) if bpm else None,
             musical_key=musical_key,
             camelot_key=camelot_key,
             energy_level=round(energy_level, 3) if energy_level is not None else None,
             file_hash=self._hash_file(path),
             analyzed_at=datetime.now(timezone.utc),
-            analysis_notes="Local MVP analysis via librosa",
+            analysis_notes=f"Channel scan: first {duration}s at {sample_rate} Hz; fast STFT chroma",
         )
 
     def _read_tags(self, path: Path) -> dict:
@@ -94,10 +100,13 @@ class AudioAnalyzer:
             return float(np.asarray(tempo).reshape(-1)[0])
         return float(tempo)
 
-    def _estimate_key(self, y: np.ndarray, sr: int) -> str | None:
+    def _estimate_key(self, y: np.ndarray, sr: int, *, fast: bool = False) -> str | None:
         if y.size == 0:
             return None
-        chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+        if fast:
+            chroma = librosa.feature.chroma_stft(y=y, sr=sr, n_fft=4096)
+        else:
+            chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
         profile = np.mean(chroma, axis=1)
 
         best_score = float("-inf")

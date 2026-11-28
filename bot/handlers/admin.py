@@ -22,8 +22,11 @@ async def scan_channel_handler(message: Message) -> None:
     if not _is_admin(message):
         await message.answer("Эта команда доступна только администратору.")
         return
-    await message.answer("Запускаю сканирование канала. Это может занять несколько минут.")
-    summary = await ChannelScanner().scan()
+    await message.answer(
+        "Запускаю полную проверку каталога. Уже проанализированные треки будут пропущены; "
+        "новые будут обрабатываться параллельно. Это может занять продолжительное время."
+    )
+    summary = await ChannelScanner().scan(limit=10000, resume=False, missing_only=True)
     await message.answer(
         f"Сканирование завершено.\n"
         f"Обработано сообщений: {summary.processed_messages}\n"

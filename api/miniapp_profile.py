@@ -1,7 +1,10 @@
 """Profile totals and shared generation leaderboard; set contents stay private."""
-from fastapi import APIRouter, Depends
+import hmac
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, field_validator
 from sqlalchemy import case, func, select
-from sqlalchemy.dialects.sqlite import insert
 
 from api.miniapp_auth import TelegramUser, current_user
 from api.miniapp_models import MiniAppMember, MiniAppSet
@@ -11,15 +14,50 @@ from database.db import SessionLocal
 router = APIRouter(prefix="/miniapp-api")
 
 
+class SubscriptionSync(BaseModel):
+    user_id: int
+    expires_at: datetime
+
+    @field_validator("expires_at")
+    @classmethod
+    def require_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("expires_at must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
 async def remember_member(session, user):
     if user.id <= 0:
         return
-    await session.execute(insert(MiniAppMember).values(user_id=user.id, first_name=user.first_name[:128])
-                          .on_conflict_do_update(index_elements=[MiniAppMember.user_id],
-                                                 set_={"first_name": user.first_name[:128]}))
+    await upsert_member(session, user.id, user.first_name[:128])
+
+
+async def upsert_member(session, user_id: int, first_name: str, expires_at=None) -> None:
+    dialect = session.bind.dialect.name
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+    elif dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        raise RuntimeError(f"Unsupported database dialect for member upsert: {dialect}")
+
+    values = {"user_id": user_id, "first_name": first_name[:128]}
+    updates = {"first_name": first_name[:128]}
+    if expires_at is not None:
+        values["subscription_expires_at"] = expires_at
+        updates["subscription_expires_at"] = expires_at
+    statement = insert(MiniAppMember).values(**values).on_conflict_do_update(
+        index_elements=[MiniAppMember.user_id], set_=updates,
+    )
+    await session.execute(statement)
 
 
 async def profile_data(session, user_id, local=False):
+    subscription_exempt = user_id in get_settings().admin_user_ids
+    member = await session.get(MiniAppMember, user_id)
+    expires_at = member.subscription_expires_at if member and not subscription_exempt else None
+    if expires_at and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
     totals = (await session.execute(select(
         func.count(MiniAppSet.id), func.coalesce(func.sum(MiniAppSet.total_duration_sec), 0),
         func.coalesce(func.sum(case((MiniAppSet.favorite.is_(True), 1), else_=0)), 0)
@@ -45,7 +83,9 @@ async def profile_data(session, user_id, local=False):
                       "favorite_genre": genres[0][0] if genres else None},
             "leaderboard": [entry(row) for row in top] if not local else [],
             "me": entry(own) if own else None,
-            "participants": participants if not local else 0, "local": local}
+            "participants": participants if not local else 0, "local": local,
+            "subscription": {"expires_at": expires_at.isoformat() if expires_at else None,
+                             "exempt": subscription_exempt}}
 
 
 @router.get("/profile")
@@ -54,3 +94,14 @@ async def profile(user: TelegramUser = Depends(current_user)):
         await remember_member(session, user)
         await session.commit()
         return await profile_data(session, user.id, get_settings().miniapp_local)
+
+
+@router.post("/internal/subscription")
+async def sync_subscription(payload: SubscriptionSync, token: str = Header(default="", alias="X-Subscription-Sync-Token")):
+    expected = get_settings().subscription_sync_token
+    if not expected or not hmac.compare_digest(token, expected):
+        raise HTTPException(401, "Unauthorized")
+    async with SessionLocal() as session:
+        await upsert_member(session, payload.user_id, "Участник", payload.expires_at)
+        await session.commit()
+    return {"ok": True, "user_id": payload.user_id, "expires_at": payload.expires_at.isoformat()}

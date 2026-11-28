@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import re
+import tempfile
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -19,6 +22,8 @@ from storage.object_storage import ObjectStorageService
 router = APIRouter(prefix="/miniapp-api")
 PREVIEW_URL_TTL = 15 * 60
 STREAM_CHUNK_SIZE = 64 * 1024
+WAVEFORM_ANALYSIS_LIMIT = 60 * 1024 * 1024
+_waveform_slots = asyncio.Semaphore(1)
 
 
 def preview_signature(track_id: int, user_id: int, expires: int) -> str:
@@ -41,6 +46,96 @@ async def create_audio_url(track_id: int, user: TelegramUser = Depends(current_u
         "url": f"/miniapp-api/audio/{track_id}?user_id={user.id}&expires={expires}&signature={signature}",
         "expires": expires,
     }
+
+
+def _analyze_waveform(bucket: str, key: str) -> dict:
+    """Build a compact RMS waveform and approximate high-energy drop markers."""
+    import librosa
+    import numpy as np
+
+    storage = ObjectStorageService()
+    suffix = Path(key).suffix or ".audio"
+    settings = get_settings()
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="waveform-", suffix=suffix, dir=settings.temp_audio_dir, delete=False
+        ) as temp:
+            path = Path(temp.name)
+            storage.client.download_fileobj(bucket, key, temp)
+        samples, sample_rate = librosa.load(path.as_posix(), sr=11_025, mono=True)
+        if samples.size == 0:
+            raise ValueError("empty audio")
+        hop = 2048
+        rms = librosa.feature.rms(y=samples, frame_length=4096, hop_length=hop)[0]
+        duration = len(samples) / sample_rate
+        bar_count = min(240, max(80, int(duration / 1.5)))
+        chunks = np.array_split(rms, bar_count)
+        values = np.array([float(chunk.max(initial=0)) for chunk in chunks], dtype=np.float32)
+        scale = max(float(np.percentile(values, 95)), 1e-6)
+        peaks = np.clip(values / scale, 0.025, 1.0)
+
+        # Loudness jumps are useful visual hints, but are not guaranteed musical drops.
+        smooth_size = max(1, round(6 * sample_rate / hop))
+        smooth = np.convolve(rms, np.ones(smooth_size) / smooth_size, mode="same")
+        candidates = []
+        min_gap = 10.0
+        for index in range(max(1, smooth_size), len(smooth)):
+            before = float(np.mean(smooth[max(0, index - smooth_size * 2):index]))
+            current = float(smooth[index])
+            second = index * hop / sample_rate
+            if before > 1e-6 and current >= before * 1.55 and current >= scale * 0.16:
+                if not candidates or second - candidates[-1] >= min_gap:
+                    candidates.append(round(second, 1))
+
+        return {
+            "duration_sec": round(duration, 2),
+            "peaks": [round(float(value), 3) for value in peaks],
+            "drop_candidates": candidates[:24],
+            "drop_markers_are_estimates": True,
+        }
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+
+@router.get("/tracks/{track_id}/waveform")
+async def get_track_waveform(track_id: int, user: TelegramUser = Depends(current_user)):
+    storage = ObjectStorageService()
+    if not storage.enabled:
+        raise HTTPException(503, "Анализ формы волны сейчас недоступен.")
+    async with SessionLocal() as session:
+        track = await session.get(Track, track_id)
+        if track is None or not track.storage_key:
+            raise HTTPException(404, "Аудиофайл этого трека не найден.")
+        metadata = copy.deepcopy(track.raw_metadata or {})
+        cached = metadata.get("waveform_v1") if isinstance(metadata, dict) else None
+        if isinstance(cached, dict):
+            return cached
+        bucket = track.storage_bucket or storage.settings.storage_bucket
+        key = track.storage_key
+
+    try:
+        head = await asyncio.to_thread(storage.client.head_object, Bucket=bucket, Key=key)
+    except ClientError as exc:
+        raise HTTPException(502, "Не удалось открыть аудиофайл для анализа.") from exc
+    if int(head.get("ContentLength", 0)) > WAVEFORM_ANALYSIS_LIMIT:
+        raise HTTPException(413, "Этот аудиофайл слишком большой для построения волны.")
+    try:
+        async with _waveform_slots:
+            waveform = await asyncio.to_thread(_analyze_waveform, bucket, key)
+    except Exception as exc:
+        raise HTTPException(422, "Не удалось проанализировать форму волны этого файла.") from exc
+
+    async with SessionLocal() as session:
+        track = await session.get(Track, track_id)
+        if track is not None:
+            updated = copy.deepcopy(track.raw_metadata or {})
+            if isinstance(updated, dict):
+                updated["waveform_v1"] = waveform
+                track.raw_metadata = updated
+                await session.commit()
+    return waveform
 
 
 def _parse_range(value: str | None, size: int) -> tuple[int, int, bool]:

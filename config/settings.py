@@ -23,21 +23,28 @@ class Settings(BaseSettings):
     source_chat: str | int = Field(alias="SOURCE_CHAT")
     subscription_channel_id: str | int = Field(default="", alias="CHANNEL_ID")
     default_scan_limit: int = Field(default=500, alias="DEFAULT_SCAN_LIMIT")
+    scan_concurrency: int = Field(default=4, ge=1, le=4, alias="SCAN_CONCURRENCY")
     supported_genres_raw: str = Field(
         default="afro_house,melodic_techno,tech_house,organic_house,progressive_house,deep_house",
         alias="SUPPORTED_GENRES",
     )
     genre_hashtag_prefix: str = Field(default="#", alias="GENRE_HASHTAG_PREFIX")
     admin_user_ids_raw: str = Field(default="", alias="ADMIN_USER_IDS")
+    subscription_report_bot_token: str = Field(default="", alias="SUBSCRIPTION_REPORT_BOT_TOKEN")
+    subscription_report_admin_ids_raw: str = Field(default="", alias="SUBSCRIPTION_REPORT_ADMIN_IDS")
+    subscription_price_rub: int = Field(default=600, ge=0, alias="SUBSCRIPTION_PRICE_RUB")
 
     api_host: str = Field(default="0.0.0.0", alias="API_HOST")
     api_port: int = Field(default=8080, alias="API_PORT")
+    admin_api_token: str = Field(default="", alias="ADMIN_API_TOKEN")
     enable_api: bool = Field(default=True, alias="ENABLE_API")
     miniapp_local: bool = Field(default=False, alias="MINIAPP_LOCAL")
     miniapp_delivery_enabled: bool = Field(default=True, alias="MINIAPP_DELIVERY_ENABLED")
     miniapp_auth_max_age: int = Field(default=3600, ge=60, le=86400, alias="MINIAPP_AUTH_MAX_AGE")
+    subscription_sync_token: str = Field(default="", alias="SUBSCRIPTION_SYNC_TOKEN")
     spotify_api_base_url: str = Field(default="https://ausensbot.online", alias="SPOTIFY_API_BASE_URL")
     spotify_api_key: str = Field(default="", alias="SPOTIFY_API_KEY")
+    spotify_partner_bot_id: int = Field(default=0, alias="SPOTIFY_PARTNER_BOT_ID")
     outbound_proxy_url: str = Field(default="", alias="OUTBOUND_PROXY_URL")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     temp_audio_dir: Path = Field(default=Path("/tmp/dj_ai_bot"), alias="TEMP_AUDIO_DIR")
@@ -68,6 +75,16 @@ class Settings(BaseSettings):
             for item in self.admin_user_ids_raw.split(",")
             if item.strip()
         }
+
+    @computed_field
+    @property
+    def subscription_report_admin_ids(self) -> set[int]:
+        report_ids = {
+            int(item.strip())
+            for item in self.subscription_report_admin_ids_raw.split(",")
+            if item.strip()
+        }
+        return report_ids or self.admin_user_ids
 
     @computed_field
     @property

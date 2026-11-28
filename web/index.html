@@ -9,17 +9,21 @@
   <link rel="icon" href="/app/static/disco-mark.svg" type="image/svg+xml">
   <link rel="preload" as="image" href="/app/static/images/pool-background.jpg">
   <link rel="stylesheet" href="/app/static/app.css?v=studio-2">
-  <link rel="stylesheet" href="/app/static/studio.css?v=spotify-api-1">
-  <link rel="stylesheet" href="/app/static/crate.css?v=spotify-playlist-1">
-  <link rel="stylesheet" href="/app/static/premium.css?v=2026-11-06-2">
+  <link rel="stylesheet" href="/app/static/studio.css?v=partner-retry-1">
+  <link rel="stylesheet" href="/app/static/crate.css?v=spotify-zip-1">
+  <link rel="stylesheet" href="/app/static/premium.css?v=spotify-watermark-1">
+  <link rel="stylesheet" href="/app/static/subscription.css?v=subscription-1">
+  <link rel="stylesheet" href="/app/static/holiday.css?v=winter-1">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="/app/static/app.js?v=2026-11-06-2" defer></script>
-  <script src="/app/static/youtube.js?v=audio-1" defer></script>
-  <script src="/app/static/spotify.js?v=2026-11-06-2" defer></script>
-  <script src="/app/static/profile.js?v=2026-11-06-2" defer></script>
+  <script src="/app/static/app.js?v=waveform-1" defer></script>
+  <script src="/app/static/youtube.js?v=partner-retry-1" defer></script>
+  <script src="/app/static/spotify.js?v=spotify-batch-1" defer></script>
+  <script src="/app/static/holiday.js?v=winter-1" defer></script>
+  <script src="/app/static/profile.js?v=subscription-1" defer></script>
   <script src="/app/static/knowledge.js?v=connection-1" defer></script>
 </head>
 <body>
+  <canvas id="holiday-snow" aria-hidden="true"></canvas>
   <div class="app-shell">
     <aside class="sidebar">
       <a class="brand" href="#home" aria-label="WZDQ POOL APP, главная">WZDQ POOL APP</a>
@@ -77,7 +81,7 @@
           <div id="youtube-history"></div>
         </section>
         <section id="page-spotify" class="page" hidden>
-          <div class="page-heading spotify-heading"><p class="eyebrow"><span class="spotify-mark" data-icon="spotify"></span> МУЗЫКАЛЬНЫЙ ПУЛ / SPOTIFY</p><h1>Музыка — <span>в твоём сете.</span></h1><p>Вставь ссылку на трек, альбом или плейлист — найдём и подготовим аудио.</p></div>
+          <div class="page-heading spotify-heading"><p class="eyebrow"><span class="spotify-mark" data-icon="spotify"></span> МУЗЫКАЛЬНЫЙ ПУЛ / SPOTIFY</p><a class="spotify-watermark" href="https://t.me/AusensBot" target="_blank" rel="noopener noreferrer" aria-label="Открыть бота AusensBot" title="Открыть бота AusensBot">AusensBot</a><h1>Музыка — <span>в твоём сете.</span></h1><p>Вставь ссылку на трек, альбом или плейлист — найдём и подготовим аудио.</p></div>
           <section class="spotify-search-card" aria-labelledby="spotify-search-title">
             <div class="spotify-search-copy"><span class="spotify-step">01 / ВСТАВЬ ССЫЛКУ</span><h2 id="spotify-search-title">Найди нужную музыку</h2><p>Можно загрузить один трек, целый альбом или плейлист.</p></div>
             <form id="spotify-form" class="spotify-form">
@@ -110,10 +114,12 @@
     </div>
     <nav class="mobile-nav" aria-label="Мобильная навигация"><button class="active" data-page="home"><span data-icon="grid"></span>Генерация</button><button data-page="pool"><span data-icon="wave"></span>Пул</button><button data-page="youtube"><span data-icon="youtube"></span>YouTube</button><button data-page="spotify"><span data-icon="spotify"></span>Spotify</button><button data-page="sets"><span data-icon="layers"></span>Мои сеты</button><button data-page="knowledge"><span data-icon="book"></span>Знания</button><button data-page="favorites"><span data-icon="heart"></span>Избранное</button></nav>
   </div>
+  <img class="holiday-mascot" src="/app/static/images/seasonal/wzdq-winter-mascot.png" alt="" aria-hidden="true">
   <section id="mini-audio-player" class="mini-audio-player" aria-label="Предпрослушивание трека" hidden>
-    <button id="mini-audio-toggle" class="mini-audio-toggle" type="button" aria-label="Воспроизвести"><span data-icon="play"></span></button>
+    <div class="mini-audio-controls"><button id="mini-audio-prev" class="mini-audio-skip" type="button" aria-label="Предыдущий трек"><span data-icon="arrow-left"></span></button><button id="mini-audio-toggle" class="mini-audio-toggle" type="button" aria-label="Воспроизвести"><span data-icon="play"></span></button><button id="mini-audio-next" class="mini-audio-skip" type="button" aria-label="Следующий трек"><span data-icon="arrow-right"></span></button></div>
     <div class="mini-audio-info"><small>WZDQ / ПРЕДПРОСЛУШИВАНИЕ</small><strong id="mini-audio-title">—</strong><span id="mini-audio-artist">—</span></div>
-    <div class="mini-audio-timeline"><time id="mini-audio-current">0:00</time><input id="mini-audio-seek" type="range" min="0" max="1000" value="0" aria-label="Позиция воспроизведения"><time id="mini-audio-duration">0:00</time></div>
+    <div class="mini-audio-timeline"><time id="mini-audio-current">0:00</time><div class="mini-audio-waveform"><canvas id="mini-audio-waveform-canvas" aria-hidden="true"></canvas><input id="mini-audio-seek" type="range" min="0" max="1000" value="0" aria-label="Перемотать трек; розовые маркеры показывают предполагаемые дропы" title="Перемотай трек; розовые маркеры — предполагаемые дропы"><span id="mini-audio-waveform-legend" class="mini-audio-waveform-legend">Загружаем форму волны…</span></div><time id="mini-audio-duration">0:00</time></div>
+    <label class="mini-audio-volume" title="Громкость"><span aria-hidden="true">−</span><input id="mini-audio-volume" type="range" min="0" max="1" step="0.01" value="0.8" aria-label="Громкость"><span aria-hidden="true">+</span></label>
     <button id="mini-audio-close" class="mini-audio-close" type="button" aria-label="Закрыть плеер">×</button>
     <audio id="mini-audio" preload="none"></audio>
   </section>

@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 
 from api.miniapp_auth import TelegramUser, current_user
-from api.miniapp_models import MiniAppYouTubeJob
+from api.miniapp_models import MiniAppYouTubeJob, MiniAppYouTubePartnerSearch
 from config.settings import get_settings
 from database.db import SessionLocal
 
@@ -85,6 +85,31 @@ class AnalyzeRequest(BaseModel):
         return normalize_url(value)
 
 
+class PartnerSearchResult(BaseModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9]{22}$")
+    name: str | None = Field(default=None, max_length=300)
+    title: str | None = Field(default=None, max_length=500)
+    artists: str | None = Field(default=None, max_length=300)
+    cover: str | None = Field(default=None, max_length=2048)
+    duration: int | None = None
+    duration_hms: str | None = Field(default=None, max_length=16)
+
+
+class PartnerSearchUpdate(BaseModel):
+    status: str = Field(pattern=r"^(found|missing|sending|sent)$")
+    result: PartnerSearchResult | None = None
+    delivery_job_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    track_title: str | None = Field(default=None, max_length=500)
+    track_artist: str | None = Field(default=None, max_length=300)
+
+    @field_validator("result")
+    @classmethod
+    def found_requires_result(cls, value, info):
+        if info.data.get("status") in {"found", "sending", "sent"} and value is None:
+            raise ValueError("Для найденного трека нужен результат партнёра.")
+        return value
+
+
 def engine_paths():
     project = Path(os.environ.get("YOUTUBE_SETLIST_PROJECT", str(ROOT.parent / "youtube_setlist_bot"))).expanduser().resolve()
     interpreter = project / ".venv-shazam/bin/python"
@@ -93,9 +118,18 @@ def engine_paths():
     return project, interpreter
 
 
-def serialize(row):
+def partner_track_key(track: dict) -> str:
+    title = " ".join(str(track.get("title", "")).casefold().split())
+    artist = " ".join(str(track.get("artist", "")).casefold().split())
+    return hashlib.sha256(f"{artist}\0{title}".encode()).hexdigest()
+
+
+def serialize(row, partner_searches: dict[str, dict] | None = None):
     tracks = json.loads(json.dumps(row.tracks))
     for track in tracks:
+        saved_search = (partner_searches or {}).get(partner_track_key(track))
+        if saved_search:
+            track["partner_search"] = saved_search
         audio = track.get("audio", {})
         if audio.get("status") == "ready":
             try:
@@ -116,20 +150,50 @@ async def owned_job(session, job_id, user_id):
     return row
 
 
+async def saved_partner_searches(session, job_ids: list[str]) -> dict[str, dict[str, dict]]:
+    if not job_ids:
+        return {}
+    rows = (await session.scalars(select(MiniAppYouTubePartnerSearch).where(
+        MiniAppYouTubePartnerSearch.job_id.in_(job_ids)
+    ))).all()
+    result: dict[str, dict[str, dict]] = {}
+    for row in rows:
+        result.setdefault(row.job_id, {})[row.track_key] = {
+            "status": row.status,
+            "result": row.result,
+            "delivery_job_id": row.delivery_job_id,
+        }
+    return result
+
+
 @router.get("/jobs")
 async def history(user: TelegramUser = Depends(current_user)):
     async with SessionLocal() as session:
         rows = (await session.scalars(select(MiniAppYouTubeJob).where(MiniAppYouTubeJob.user_id == user.id)
                                       .order_by(MiniAppYouTubeJob.created_at.desc()).limit(30))).all()
-    return [serialize(row) for row in rows]
+        searches = await saved_partner_searches(session, [row.id for row in rows])
+    return [serialize(row, searches.get(row.id)) for row in rows]
 
 
 @router.post("/jobs", status_code=202)
 async def start(body: AnalyzeRequest, request: Request, user: TelegramUser = Depends(current_user)):
-    engine_paths()
-    await asyncio.to_thread(cleanup_audio)
     state = request.app.state
     async with state.youtube_lock:
+        # Reuse the user's saved analysis for this canonical video URL. This
+        # keeps the recognized tracklist and partner search results intact when
+        # the same set is pasted again after navigating away or restarting.
+        async with SessionLocal() as session:
+            existing = await session.scalar(
+                select(MiniAppYouTubeJob)
+                .where(MiniAppYouTubeJob.user_id == user.id, MiniAppYouTubeJob.url == body.url)
+                .order_by(MiniAppYouTubeJob.created_at.desc())
+                .limit(1)
+            )
+            if existing:
+                searches = await saved_partner_searches(session, [existing.id])
+                return serialize(existing, searches.get(existing.id))
+        engine_paths()
+        await asyncio.to_thread(cleanup_audio)
         if state.youtube_tasks:
             raise HTTPException(409, "Сейчас уже разбирается один сет. Дождись завершения и попробуй снова.")
         previous = state.youtube_limits.get(user.id, 0)
@@ -150,7 +214,40 @@ async def start(body: AnalyzeRequest, request: Request, user: TelegramUser = Dep
 @router.get("/jobs/{job_id}")
 async def detail(job_id: str, user: TelegramUser = Depends(current_user)):
     async with SessionLocal() as session:
-        return serialize(await owned_job(session, job_id, user.id))
+        row = await owned_job(session, job_id, user.id)
+        searches = await saved_partner_searches(session, [job_id])
+        return serialize(row, searches.get(job_id))
+
+
+@router.put("/jobs/{job_id}/tracks/{track_index}/partner-search")
+async def save_partner_search(job_id: str, track_index: int, body: PartnerSearchUpdate,
+                              user: TelegramUser = Depends(current_user)):
+    async with SessionLocal() as session:
+        row = await owned_job(session, job_id, user.id)
+        tracks = json.loads(json.dumps(row.tracks))
+        if body.track_title is not None and body.track_artist is not None:
+            requested_key = partner_track_key({"title": body.track_title, "artist": body.track_artist})
+            track_index = next((index for index, track in enumerate(tracks)
+                                if partner_track_key(track) == requested_key), -1)
+        if track_index < 0 or track_index >= len(tracks):
+            raise HTTPException(404, "Трек не найден в этом разборе.")
+        tracks[track_index]["partner_search"] = {
+            "status": body.status,
+            "result": body.result.model_dump(mode="json", exclude_none=True) if body.result else None,
+            "delivery_job_id": body.delivery_job_id,
+        }
+        row.tracks = tracks
+        track_key = partner_track_key(tracks[track_index])
+        saved = await session.get(MiniAppYouTubePartnerSearch, (job_id, track_key))
+        if saved is None:
+            saved = MiniAppYouTubePartnerSearch(job_id=job_id, track_key=track_key,
+                                                status=body.status)
+            session.add(saved)
+        saved.status = body.status
+        saved.result = body.result.model_dump(mode="json", exclude_none=True) if body.result else None
+        saved.delivery_job_id = body.delivery_job_id
+        await session.commit()
+    return {"status": "saved"}
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -210,15 +307,30 @@ async def analyze_worker(app, job_id, url, audio_only=False):
                     continue
                 if event.get("type") == "progress":
                     async with SessionLocal() as session:
-                        await session.execute(update(MiniAppYouTubeJob).where(MiniAppYouTubeJob.id == job_id)
-                                              .values(progress=str(event.get("message", ""))[:6000],
-                                                      tracks=event.get("tracks", [])[:1000]))
+                        row = await session.get(MiniAppYouTubeJob, job_id)
+                        incoming = event.get("tracks", [])[:1000]
+                        if row:
+                            previous = {partner_track_key(track): track["partner_search"]
+                                        for track in row.tracks if track.get("partner_search")}
+                            for track in incoming:
+                                if partner_track_key(track) in previous:
+                                    track["partner_search"] = previous[partner_track_key(track)]
+                            row.progress = str(event.get("message", ""))[:6000]
+                            row.tracks = incoming
                         await session.commit()
                 elif event.get("type") in {"report", "result"}:
                     async with SessionLocal() as session:
-                        await session.execute(update(MiniAppYouTubeJob).where(MiniAppYouTubeJob.id == job_id).values(
-                            title=str(event.get("title", "DJ-сет"))[:1000], report=str(event.get("report", ""))[:200000],
-                            tracks=event.get("tracks", [])[:1000]))
+                        row = await session.get(MiniAppYouTubeJob, job_id)
+                        incoming = event.get("tracks", [])[:1000]
+                        if row:
+                            previous = {partner_track_key(track): track["partner_search"]
+                                        for track in row.tracks if track.get("partner_search")}
+                            for track in incoming:
+                                if partner_track_key(track) in previous:
+                                    track["partner_search"] = previous[partner_track_key(track)]
+                            row.title = str(event.get("title", "DJ-сет"))[:1000]
+                            row.report = str(event.get("report", ""))[:200000]
+                            row.tracks = incoming
                         await session.commit()
                     if event.get("type") == "result":
                         status = "completed"

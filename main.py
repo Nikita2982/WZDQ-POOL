@@ -11,6 +11,7 @@ from uvicorn import Config, Server
 
 from api.app import create_app
 from bot.handlers.admin import router as admin_router
+from bot.handlers.subscription_events import router as subscription_events_router
 from bot.handlers.user import router as user_router
 from config.settings import get_settings
 from database.db import close_db, init_db
@@ -20,6 +21,11 @@ from subscription import SubscriptionRequiredMiddleware
 
 async def run_bot() -> None:
     settings = get_settings()
+    logging.getLogger(__name__).info(
+        "Subscription reports configured: dedicated_bot=%s recipients=%s",
+        bool(settings.subscription_report_bot_token),
+        len(settings.subscription_report_admin_ids),
+    )
     session = AiohttpSession(proxy=settings.outbound_proxy_url or None)
     bot = Bot(
         token=settings.telegram_bot_token,
@@ -31,6 +37,7 @@ async def run_bot() -> None:
     dispatcher.callback_query.outer_middleware(SubscriptionRequiredMiddleware())
     dispatcher.include_router(user_router)
     dispatcher.include_router(admin_router)
+    dispatcher.include_router(subscription_events_router)
 
     try:
         try:
@@ -68,7 +75,7 @@ async def run_bot() -> None:
 
         live_monitor_task = asyncio.create_task(run_live_monitor())
         try:
-            await dispatcher.start_polling(bot)
+            await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
         finally:
             live_monitor_task.cancel()
             await asyncio.gather(live_monitor_task, return_exceptions=True)

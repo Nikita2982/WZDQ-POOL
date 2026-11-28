@@ -1,0 +1,4 @@
+.subscription-countdown{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 12px;margin:12px 0;padding:16px 18px;border:1px solid #bc81d52d;border-radius:16px;background:linear-gradient(110deg,#180f20,#120e17);color:#c8b4d9}
+.subscription-countdown span{font-size:13px}
+.subscription-countdown strong{color:#f5eff9;font-size:16px;font-variant-numeric:tabular-nums}
+.subscription-countdown small{flex-basis:100%;margin-top:-4px;color:#9f95a6;font-size:11px;line-height:1.5}

@@ -15,14 +15,16 @@ import aiofiles
 import aiohttp
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.enums import ChatAction
-from aiogram.types import FSInputFile
+from aiogram.types import FSInputFile, InputMediaAudio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from api.miniapp_auth import TelegramUser, current_user
+from api.miniapp_models import MiniAppSpotifyDeliveryJob
 from config.settings import get_settings
+from database.db import SessionLocal
 
 router = APIRouter(prefix="/miniapp-api/spotify", tags=["spotify"])
 logger = logging.getLogger(__name__)
@@ -33,6 +35,11 @@ AUDIO_FORMAT = "mp3"
 UPSTREAM_AUDIO_FORMAT = "mp3"
 AUDIO_LINK_TTL = 15 * 60
 STREAM_CHUNK_SIZE = 64 * 1024
+PARTNER_SEARCH_CACHE_TTL = 6 * 60 * 60
+PARTNER_SEARCH_CACHE_MAX = 5000
+_partner_search_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_partner_search_inflight: dict[tuple[str, str], asyncio.Task] = {}
+_partner_search_lock = asyncio.Lock()
 
 
 class SpotifyUrlRequest(BaseModel):
@@ -46,7 +53,67 @@ class SpotifyDeliveryTrack(BaseModel):
 
 
 class SpotifyDeliveryRequest(BaseModel):
-    tracks: list[SpotifyDeliveryTrack] = Field(min_length=1, max_length=100)
+    tracks: list[SpotifyDeliveryTrack] = Field(min_length=1, max_length=500)
+
+
+async def _partner_track_search(track_name: str, artists: str) -> dict:
+    normalize = lambda value: " ".join(value.casefold().split())
+    key = (normalize(track_name), normalize(artists))
+    now = time.monotonic()
+    cached = _partner_search_cache.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    async with _partner_search_lock:
+        cached = _partner_search_cache.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        task = _partner_search_inflight.get(key)
+        if task is None:
+            async def lookup_with_retry() -> dict:
+                for attempt in range(2):
+                    try:
+                        return await _partner_json("/api/v1/wzdq/search/track", {
+                            "track_name": track_name,
+                            "artists": artists,
+                        })
+                    except HTTPException as exc:
+                        if exc.status_code not in {502, 503, 504} or attempt == 1:
+                            raise
+                        logger.warning("Partner track search temporarily failed; retrying once")
+                        await asyncio.sleep(1.5)
+                raise RuntimeError("unreachable partner search retry state")
+
+            task = asyncio.create_task(lookup_with_retry())
+            _partner_search_inflight[key] = task
+
+    try:
+        payload = await asyncio.shield(task)
+    except BaseException:
+        if task.done():
+            async with _partner_search_lock:
+                if _partner_search_inflight.get(key) is task:
+                    _partner_search_inflight.pop(key, None)
+        raise
+
+    async with _partner_search_lock:
+        if _partner_search_inflight.get(key) is task:
+            _partner_search_inflight.pop(key, None)
+            # Keep successful partner matches, but let null results be retried:
+            # catalogue entries may appear after the first lookup.
+            if isinstance(payload.get("result"), dict):
+                _partner_search_cache[key] = (time.monotonic() + PARTNER_SEARCH_CACHE_TTL, payload)
+            expired = [item for item, (expires, _) in _partner_search_cache.items() if expires <= time.monotonic()]
+            for item in expired:
+                _partner_search_cache.pop(item, None)
+            while len(_partner_search_cache) > PARTNER_SEARCH_CACHE_MAX:
+                _partner_search_cache.pop(next(iter(_partner_search_cache)))
+    return payload
+
+
+class PartnerTrackSearchRequest(BaseModel):
+    track_name: str = Field(min_length=1, max_length=300)
+    artists: str = Field(min_length=1, max_length=300)
 
 
 def canonical_spotify_url(value: str) -> tuple[str, str, str]:
@@ -146,6 +213,12 @@ async def spotify_item(body: SpotifyUrlRequest, _: TelegramUser = Depends(curren
     return await _partner_json("/api/v1/wzdq/item", {"url": url})
 
 
+@router.post("/search-track")
+async def search_partner_track(body: PartnerTrackSearchRequest, _: TelegramUser = Depends(current_user)):
+    """Find a YouTube-set track by title and artist in the partner's catalogue."""
+    return await _partner_track_search(body.track_name.strip(), body.artists.strip())
+
+
 @router.post("/download")
 async def spotify_download(body: SpotifyUrlRequest, user: TelegramUser = Depends(current_user)):
     url, media_type, media_id = canonical_spotify_url(body.url)
@@ -213,7 +286,9 @@ async def _animate_delivery_message(bot, chat_id: int, message_id: int, job: dic
     while not stop.is_set():
         current = job["tracks"][min(job["current_index"], len(job["tracks"]) - 1)]
         if len(job["tracks"]) > 1:
-            text = f"{frames[index % len(frames)]} Отправляю трек {job['current_index'] + 1} из {len(job['tracks'])}…\n{current.title}"
+            batch_end = min(job["current_index"] + 10, len(job["tracks"]))
+            text = (f"{frames[index % len(frames)]} Отправляю аудиоальбом · треки "
+                    f"{job['current_index'] + 1}–{batch_end} из {len(job['tracks'])}…\n{current.title}")
         else:
             text = f"{frames[index % len(frames)]} Скачиваю и отправляю трек…\n{current.title}"
         try:
@@ -230,13 +305,121 @@ async def _animate_delivery_message(bot, chat_id: int, message_id: int, job: dic
 async def _send_chat_action(bot, chat_id: int, stop: asyncio.Event):
     while not stop.is_set():
         try:
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_AUDIO)
         except TelegramAPIError:
             return
         try:
             await asyncio.wait_for(stop.wait(), timeout=4)
         except TimeoutError:
             continue
+
+
+async def _send_spotify_audio_batch(bot, chat_id: int, tracks: list[SpotifyDeliveryTrack], job: dict) -> None:
+    """Download partner MP3s and send them in Telegram audio albums of up to 10."""
+    settings = get_settings()
+    downloaded: list[tuple[SpotifyDeliveryTrack, Path]] = []
+    failed: list[SpotifyDeliveryTrack] = []
+    try:
+        for track in tracks:
+            with tempfile.NamedTemporaryFile(
+                prefix="spotify-", suffix=".mp3", dir=settings.temp_audio_dir, delete=False,
+            ) as temporary:
+                path = Path(temporary.name)
+            try:
+                await _download_spotify_file(track.track_id, path)
+            except asyncio.CancelledError:
+                path.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                path.unlink(missing_ok=True)
+                failed.append(track)
+                job.setdefault("errors", []).append(f"{track.title}: {str(exc)[:180]}")
+                logger.exception("Spotify audio download failed: job_id=%s track_id=%s", job["id"], track.track_id)
+                continue
+            downloaded.append((track, path))
+
+        try:
+            if len(downloaded) == 1:
+                track, path = downloaded[0]
+                await bot.send_audio(
+                    chat_id=chat_id,
+                    audio=FSInputFile(path, filename=_safe_audio_filename(track.title, track.performer)),
+                    title=track.title,
+                    performer=track.performer or None,
+                )
+                job["sent_track_ids"].append(track.track_id)
+            elif downloaded:
+                media = [
+                    InputMediaAudio(
+                        media=FSInputFile(path, filename=_safe_audio_filename(track.title, track.performer)),
+                        title=track.title,
+                        performer=track.performer or None,
+                    )
+                    for track, path in downloaded
+                ]
+                await bot.send_media_group(chat_id=chat_id, media=media)
+                job["sent_track_ids"].extend(track.track_id for track, _ in downloaded)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # If Telegram rejects the album, keep delivery moving by falling
+            # back to individual audio messages for this batch.
+            logger.exception("Spotify media group failed; falling back to individual sends: job_id=%s", job["id"])
+            for track, path in downloaded:
+                try:
+                    await bot.send_audio(
+                        chat_id=chat_id,
+                        audio=FSInputFile(path, filename=_safe_audio_filename(track.title, track.performer)),
+                        title=track.title,
+                        performer=track.performer or None,
+                    )
+                    job["sent_track_ids"].append(track.track_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as item_exc:
+                    failed.append(track)
+                    job.setdefault("errors", []).append(f"{track.title}: {str(item_exc)[:180]}")
+                    logger.exception("Spotify individual fallback failed: job_id=%s track_id=%s", job["id"], track.track_id)
+        affected_ids = {track.track_id for track in tracks}
+        job["failed_track_ids"] = [item for item in job["failed_track_ids"] if item not in affected_ids]
+        job["failed_track_ids"].extend(track.track_id for track in failed)
+        await _save_spotify_delivery_job(job)
+    finally:
+        for _, path in downloaded:
+            path.unlink(missing_ok=True)
+
+
+async def _save_spotify_delivery_job(job: dict) -> None:
+    async with SessionLocal() as session:
+        row = await session.get(MiniAppSpotifyDeliveryJob, job["id"])
+        if row is None:
+            row = MiniAppSpotifyDeliveryJob(id=job["id"], user_id=job["user_id"],
+                                           tracks=[], mode=job["mode"], message_id=job["message_id"],
+                                           created_at=job["created_at"])
+            session.add(row)
+        row.user_id = job["user_id"]
+        row.tracks = [track.model_dump(mode="json") if isinstance(track, SpotifyDeliveryTrack) else track
+                      for track in job["tracks"]]
+        row.mode = job["mode"]
+        row.current_index = int(job.get("current_index", 0))
+        row.sent_track_ids = list(job.get("sent_track_ids", []))
+        row.failed_track_ids = list(job.get("failed_track_ids", []))
+        row.errors = list(job.get("errors", []))
+        row.message_id = job["message_id"]
+        row.status = job["status"]
+        row.message = job.get("message", "")
+        row.created_at = float(job["created_at"])
+        await session.commit()
+
+
+def _restore_spotify_delivery_job(row: MiniAppSpotifyDeliveryJob) -> dict:
+    return {"id": row.id, "user_id": row.user_id,
+            "tracks": [SpotifyDeliveryTrack.model_validate(track) for track in row.tracks],
+            "mode": row.mode, "current_index": row.current_index,
+            "sent_track_ids": list(row.sent_track_ids or []),
+            "failed_track_ids": list(row.failed_track_ids or []), "errors": list(row.errors or []),
+            "message_id": row.message_id, "status": row.status, "message": row.message,
+            "created_at": row.created_at}
 
 
 async def _spotify_delivery_worker(app, job_id: str):
@@ -251,41 +434,23 @@ async def _spotify_delivery_worker(app, job_id: str):
     try:
         async with state.spotify_delivery_slots:
             job["status"] = "sending"
+            await _save_spotify_delivery_job(job)
             animation_task = asyncio.create_task(_animate_delivery_message(
                 bot, chat_id, status_message_id, job, stop_animation,
             ))
             settings = get_settings()
-            for index, track in enumerate(tracks):
-                job["current_index"] = index
-                file_path: Path | None = None
+            unsent = [track for track in tracks if track.track_id not in job["sent_track_ids"]]
+            for offset in range(0, len(unsent), 10):
+                batch = unsent[offset:offset + 10]
+                job["current_index"] = tracks.index(batch[0])
+                await _save_spotify_delivery_job(job)
+                stop_action = asyncio.Event()
+                action_task = asyncio.create_task(_send_chat_action(bot, chat_id, stop_action))
                 try:
-                    with tempfile.NamedTemporaryFile(
-                        prefix="spotify-", suffix=".mp3", dir=settings.temp_audio_dir, delete=False,
-                    ) as temporary:
-                        file_path = Path(temporary.name)
-                    await _download_spotify_file(track.track_id, file_path)
-
-                    stop_action = asyncio.Event()
-                    action_task = asyncio.create_task(_send_chat_action(bot, chat_id, stop_action))
-                    try:
-                        await bot.send_audio(
-                            chat_id=chat_id,
-                            audio=FSInputFile(file_path, filename=_safe_audio_filename(track.title, track.performer)),
-                            title=track.title,
-                            performer=track.performer or None,
-                        )
-                    finally:
-                        stop_action.set()
-                        await action_task
-                    job["sent_track_ids"].append(track.track_id)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("Spotify playlist item delivery failed: job_id=%s track_id=%s", job_id, track.track_id)
-                    job["failed_track_ids"].append(track.track_id)
+                    await _send_spotify_audio_batch(bot, chat_id, batch, job)
                 finally:
-                    if file_path:
-                        file_path.unlink(missing_ok=True)
+                    stop_action.set()
+                    await action_task
 
             sent_count = len(job["sent_track_ids"])
             failed_count = len(job["failed_track_ids"])
@@ -295,12 +460,15 @@ async def _spotify_delivery_worker(app, job_id: str):
             elif sent_count:
                 job["message"] = f"Отправлено треков: {sent_count} из {len(tracks)}. Не удалось отправить: {failed_count}."
             else:
-                job["message"] = "Не получилось отправить треки. Попробуй ещё раз из Mini App."
+                job["message"] = (job.get("errors") or ["Не получилось отправить трек."])[0]
+            await _save_spotify_delivery_job(job)
             try:
                 await bot.edit_message_text(
                     chat_id=chat_id, message_id=status_message_id,
                     text=(f"✅ Отправил в чат {sent_count} из {len(tracks)} треков."
                           if job["status"] == "completed" else
+                          f"⚠️ {job['message']}"
+                          if sent_count == 0 else
                           f"⚠️ Отправил {sent_count} из {len(tracks)} треков. Не удалось: {failed_count}."),
                 )
             except TelegramAPIError:
@@ -308,15 +476,17 @@ async def _spotify_delivery_worker(app, job_id: str):
     except asyncio.CancelledError:
         job["status"] = "interrupted"
         job["message"] = "Отправка прервалась. Запусти её ещё раз из Mini App."
+        await _save_spotify_delivery_job(job)
         raise
-    except Exception:
+    except Exception as exc:
         logger.exception("Spotify track delivery failed: job_id=%s user_id=%s", job_id, chat_id)
         job["status"] = "failed"
-        job["message"] = "Не получилось отправить трек. Попробуй ещё раз из Mini App."
+        job["message"] = str(exc)[:240] if isinstance(exc, RuntimeError) else "Не получилось отправить треки. Попробуй ещё раз из Mini App."
+        await _save_spotify_delivery_job(job)
         try:
             await bot.edit_message_text(
                 chat_id=chat_id, message_id=status_message_id,
-                text="⚠️ Не получилось отправить треки. Попробуй ещё раз из Mini App.",
+                text=f"⚠️ {job['message']}",
             )
         except TelegramAPIError:
             pass
@@ -378,15 +548,18 @@ async def deliver_spotify_track(
         "id": job_id,
         "user_id": user.id,
         "tracks": tracks,
+        "mode": "tracks",
         "current_index": 0,
         "sent_track_ids": [],
         "failed_track_ids": [],
+        "errors": [],
         "message_id": status_message.message_id,
         "status": "queued",
-        "message": (f"Готовлю {len(tracks)} треков и отправлю их по очереди в чат."
-                    if len(tracks) > 1 else "Готовлю трек и отправлю его следующим сообщением."),
+        "message": (f"Готовлю {len(tracks)} треков и отправлю их аудиоальбомами по 10."
+                    if len(tracks) > 1 else "Готовлю трек и отправлю его в чат."),
         "created_at": time.time(),
     }
+    await _save_spotify_delivery_job(job)
     state.spotify_delivery_jobs[job_id] = job
     state.spotify_delivery_active[user.id] = job_id
     task = asyncio.create_task(_spotify_delivery_worker(request.app, job_id))
@@ -398,6 +571,10 @@ async def deliver_spotify_track(
 @router.get("/deliver/{job_id}")
 async def spotify_delivery_status(job_id: str, request: Request, user: TelegramUser = Depends(current_user)):
     job = request.app.state.spotify_delivery_jobs.get(job_id)
+    if not job:
+        async with SessionLocal() as session:
+            row = await session.get(MiniAppSpotifyDeliveryJob, job_id)
+            job = _restore_spotify_delivery_job(row) if row else None
     if not job or job["user_id"] != user.id:
         raise HTTPException(404, "Отправка не найдена.")
     return {

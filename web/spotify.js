@@ -1,4 +1,8 @@
 'use strict';
+document.querySelector('.spotify-watermark')?.addEventListener('click',event=>{
+  const telegram=window.Telegram?.WebApp;
+  if(telegram?.openTelegramLink){event.preventDefault();telegram.openTelegramLink('https://t.me/AusensBot');}
+});
 const spotify={url:'',canonicalUrl:null,mediaType:null,metadata:null,download:null,currentTracks:[],available:false,loading:false,polling:false,pollTimer:null,expiresAt:0,requestId:0,deliveryByTrack:{},activeDeliveryTrackId:null};
 function normalizeSpotifyUrl(value){
   try{
@@ -60,9 +64,8 @@ function renderSpotify(){
   const cards=tracks.length?tracks.map((track,index)=>spotifyCard(track,index)).join(''):`<div class="spotify-empty"><span class="spotify-empty-icon" data-icon="info"></span><div><strong>В списке пока нет треков</strong><p>Обнови статус загрузки через несколько секунд.</p></div></div>`;
   const readyToSend=tracks.filter(track=>track.audio_url&&spotify.deliveryByTrack[String(track.id)]!=='sent');
   const pendingItems=items.filter(item=>!item.audio_url&&Number(item.progress)!==101).length;
-  const collectionButton=!isSingle&&readyToSend.length>0&&readyToSend.length<=100
-    ?`<button class="primary spotify-collection-send" id="spotify-deliver-collection" type="button" ${spotify.activeDeliveryTrackId?'disabled':''}><span data-icon="send"></span>${pendingItems?`Отправить готовые в бот · ${readyToSend.length} из ${total}`:`Скачать ${spotify.mediaType==='playlist'?'плейлист':'альбом'} в бот · ${readyToSend.length}`}</button>`
-    :!isSingle&&readyToSend.length>100?'<p class="spotify-collection-limit">Весь список больше 100 треков. Отправь готовые треки по одному.</p>':'';
+  const collectionButton=!isSingle&&readyToSend.length>0
+    ?`<button class="primary spotify-collection-send" id="spotify-deliver-collection" type="button" ${spotify.activeDeliveryTrackId?'disabled':''}><span data-icon="send"></span>${pendingItems?`Скачать готовые в чат · ${readyToSend.length} из ${total}`:`Скачать все в чат · ${readyToSend.length} треков`}</button>`:'';
   const refresh=!done&&!failed?'<button class="secondary spotify-refresh" id="spotify-refresh" type="button">Обновить статус</button>':'';
   result.innerHTML=`${summary}${progressBar}${collectionButton}<div class="spotify-track-list">${cards}</div>${refresh}`;hydrateIcons(result);
   setSpotifySteps(failed?'error':done?'ready':'search');
