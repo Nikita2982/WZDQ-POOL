@@ -81,14 +81,27 @@
           <div id="youtube-history"></div>
         </section>
         <section id="page-spotify" class="page" hidden>
-          <div class="page-heading spotify-heading"><p class="eyebrow"><span class="spotify-mark" data-icon="spotify"></span> МУЗЫКАЛЬНЫЙ ПУЛ / SPOTIFY</p><a class="spotify-watermark" href="https://t.me/AusensBot" target="_blank" rel="noopener noreferrer" aria-label="Открыть бота AusensBot" title="Открыть бота AusensBot">AusensBot</a><h1>Музыка — <span>в твоём сете.</span></h1><p>Вставь ссылку на трек, альбом или плейлист — найдём и подготовим аудио.</p></div>
+          <div class="page-heading spotify-heading"><p class="eyebrow"><span class="spotify-mark" data-icon="spotify"></span> МУЗЫКАЛЬНЫЙ ПУЛ / SPOTIFY</p><a class="spotify-watermark" href="https://t.me/AusensBot" target="_blank" rel="noopener noreferrer" aria-label="Открыть бота AusensBot" title="Открыть бота AusensBot">AusensBot</a><h1>Музыка — <span>в твоём сете.</span></h1><p>Вставь ссылку или найди трек по названию — найдём и подготовим аудио.</p></div>
           <section class="spotify-search-card" aria-labelledby="spotify-search-title">
-            <div class="spotify-search-copy"><span class="spotify-step">01 / ВСТАВЬ ССЫЛКУ</span><h2 id="spotify-search-title">Найди нужную музыку</h2><p>Можно загрузить один трек, целый альбом или плейлист.</p></div>
+            <div class="spotify-search-copy"><span class="spotify-step">01 / ПОИСК МУЗЫКИ</span><h2 id="spotify-search-title">Найди нужную музыку</h2><p>Ищи по ссылке на трек, альбом или плейлист либо по названию и исполнителю.</p></div>
             <form id="spotify-form" class="spotify-form">
-              <label for="spotify-url">Ссылка на трек, альбом или плейлист</label>
-              <div class="spotify-input-row"><span data-icon="spotify"></span><input id="spotify-url" name="url" type="url" inputmode="url" autocomplete="off" placeholder="https://open.spotify.com/track/…" maxlength="2048" required><button class="spotify-paste" id="spotify-paste" type="button">Вставить</button></div>
-              <p class="spotify-validation" id="spotify-validation" aria-live="polite">Подойдут ссылки на трек, альбом или плейлист Spotify.</p>
-              <button class="primary spotify-submit" id="spotify-submit" type="submit" disabled><span data-icon="arrow-right"></span>Проверяем подключение…</button>
+              <div class="spotify-mode-tabs" role="tablist" aria-label="Способ поиска"><button class="active" id="spotify-mode-link" type="button" role="tab" aria-selected="true">По ссылке</button><button id="spotify-mode-title" type="button" role="tab" aria-selected="false">По названию</button></div>
+              <div id="spotify-link-fields">
+                <label for="spotify-url">Ссылка на трек, альбом или плейлист</label>
+                <div class="spotify-input-row"><span data-icon="spotify"></span><input id="spotify-url" name="url" type="url" inputmode="url" autocomplete="off" placeholder="https://open.spotify.com/track/…" maxlength="2048"><button class="spotify-paste" id="spotify-paste" type="button">Вставить</button></div>
+                <p class="spotify-validation" id="spotify-validation" aria-live="polite">Подойдут ссылки на трек, альбом или плейлист Spotify.</p>
+                <button class="spotify-switch-title" id="spotify-switch-title" type="button" hidden>Искать этот текст по названию</button>
+                <button class="primary spotify-submit" id="spotify-submit" type="submit" disabled><span data-icon="arrow-right"></span>Проверяем подключение…</button>
+              </div>
+              <div id="spotify-title-fields" hidden>
+                <div class="spotify-title-search-fields">
+                  <label for="spotify-track-title">Название трека</label><div class="spotify-input-row"><span data-icon="search"></span><input id="spotify-track-title" type="search" autocomplete="off" placeholder="Например, One More Time" maxlength="300"></div>
+                  <label for="spotify-track-artists">Исполнитель</label><div class="spotify-input-row"><span data-icon="wave"></span><input id="spotify-track-artists" type="text" autocomplete="off" placeholder="Например, Daft Punk" maxlength="300"></div>
+                  <div id="spotify-title-suggestions" class="spotify-title-suggestions" role="listbox" aria-label="Совпадения у партнёра" hidden></div>
+                </div>
+                <p class="spotify-validation" id="spotify-title-validation" aria-live="polite">Ищем только в каталоге партнёра. Укажи название и исполнителя.</p>
+                <button class="primary spotify-submit" id="spotify-title-submit" type="button" disabled><span data-icon="search"></span>Найти трек</button>
+              </div>
             </form>
           </section>
           <div class="spotify-flow" aria-label="Этапы получения трека"><div class="spotify-flow-step active" data-spotify-step="link"><i>1</i><span>Ссылка</span></div><b></b><div class="spotify-flow-step" data-spotify-step="search"><i>2</i><span>Поиск файла</span></div><b></b><div class="spotify-flow-step" data-spotify-step="ready"><i>3</i><span>Готово</span></div></div>
